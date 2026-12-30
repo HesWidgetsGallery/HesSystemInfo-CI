@@ -1,0 +1,306 @@
+name: HesSystemInfo CI
+
+# 安全约束（公开 CI 仓库访问私有源码仓库）：
+#   1. 禁止 pull_request / pull_request_target 触发，防止外部 PR 篡改工作流窃取 Token；
+#   2. 仅允许仓库维护者通过 workflow_dispatch 或私有仓 repository_dispatch 触发；
+#   3. checkout 强制 persist-credentials: false，且不上传包含源码/SDK 的公开 Artifacts。
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "HesSystemInfo branch, tag, or commit SHA to build"
+        required: false
+        default: "main"
+        type: string
+      platforms:
+        description: "Platforms to run"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - linux
+          - macos
+  repository_dispatch:
+    types:
+      - build-hes-systeminfo
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hes-systeminfo-ci-${{ inputs.ref || github.event.client_payload.ref || 'main' }}-${{ inputs.platforms || 'all' }}
+  cancel-in-progress: true
+
+jobs:
+  preflight:
+    name: Preflight & Ref Resolution
+    runs-on: ubuntu-24.04
+    outputs:
+      target_ref: ${{ steps.resolve.outputs.target_ref }}
+      run_windows: ${{ steps.resolve.outputs.run_windows }}
+      run_linux: ${{ steps.resolve.outputs.run_linux }}
+      run_macos: ${{ steps.resolve.outputs.run_macos }}
+    steps:
+      - name: Validate secret token and resolve inputs
+        id: resolve
+        shell: bash
+        env:
+          HAS_TOKEN: ${{ secrets.HES_SYSTEMINFO_TOKEN != '' }}
+          INPUT_REF: ${{ inputs.ref }}
+          DISPATCH_REF: ${{ github.event.client_payload.ref }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+        run: |
+          if [ "${HAS_TOKEN}" != "true" ]; then
+            echo "::error::Repository secret HES_SYSTEMINFO_TOKEN is not configured."
+            echo "Create a read-only Fine-Grained PAT (Contents: Read-only on HesWidgetsGallery/HesSystemInfo) and save it as HES_SYSTEMINFO_TOKEN."
+            exit 1
+          fi
+
+          TARGET_REF="${INPUT_REF:-${DISPATCH_REF:-main}}"
+          PLATFORMS="${INPUT_PLATFORMS:-all}"
+
+          echo "target_ref=${TARGET_REF}" >> "${GITHUB_OUTPUT}"
+          if [ "${PLATFORMS}" = "all" ] || [ "${PLATFORMS}" = "windows" ]; then
+            echo "run_windows=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_windows=false" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ "${PLATFORMS}" = "all" ] || [ "${PLATFORMS}" = "linux" ]; then
+            echo "run_linux=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_linux=false" >> "${GITHUB_OUTPUT}"
+          fi
+          if [ "${PLATFORMS}" = "all" ] || [ "${PLATFORMS}" = "macos" ]; then
+            echo "run_macos=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "run_macos=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+          echo "Resolved target_ref=${TARGET_REF}, platforms=${PLATFORMS}"
+
+  windows-msvc:
+    name: Windows MSVC (${{ matrix.preset }})
+    needs: preflight
+    if: needs.preflight.outputs.run_windows == 'true'
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - windows-core-static
+          - windows-static
+          - windows-shared
+    steps:
+      - name: Checkout HesSystemInfo (private)
+        uses: actions/checkout@v4
+        with:
+          repository: HesWidgetsGallery/HesSystemInfo
+          ref: ${{ needs.preflight.outputs.target_ref }}
+          token: ${{ secrets.HES_SYSTEMINFO_TOKEN }}
+          path: HesSystemInfo
+          persist-credentials: false
+
+      - name: Configure, Build, Smoke Run, Install & PackageConsumer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          Set-Location HesSystemInfo
+
+          $preset = "${{ matrix.preset }}"
+          $installPrefix = Join-Path (Get-Location) "build/install/$preset"
+
+          cmake --preset $preset -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build --preset $preset --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "build/$preset/RelWithDebInfo/hes_systeminfo_core_example.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          if ($preset -ne "windows-core-static") {
+            & "build/$preset/RelWithDebInfo/hes_systeminfo_cli.exe" `
+              --components=Os,Cpu,Memory --no-sensitive --summary
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          cmake --install "build/$preset" --config RelWithDebInfo --prefix "$installPrefix"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # 确认安装包导出配置不泄漏内部 ThirdParty 或外部 Reference 路径
+          $leaks = Get-ChildItem -Path "$installPrefix/lib/cmake/HesSystemInfo" -Filter *.cmake |
+            Select-String -Pattern "ThirdParty|third_party|Reference"
+          if ($leaks) {
+            Write-Error "Leaked internal dependency path in installed CMake config!"
+            exit 1
+          }
+
+          $consumerComponents = if ($preset -eq "windows-core-static") {
+            "Core"
+          } else {
+            "SystemInfo;OS;CPU;Memory"
+          }
+
+          cmake -S "$installPrefix/share/HesSystemInfo/examples/PackageConsumer" `
+            -B "build/consume-$preset" -A x64 `
+            -DCMAKE_PREFIX_PATH="$installPrefix" `
+            "-DHES_SYSTEMINFO_CONSUMER_COMPONENTS=$consumerComponents"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          cmake --build "build/consume-$preset" --config RelWithDebInfo --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & "build/consume-$preset/RelWithDebInfo/hes_systeminfo_package_example.exe"
+          exit $LASTEXITCODE
+
+  linux-gcc14:
+    name: Linux GCC 14 (${{ matrix.preset }})
+    needs: preflight
+    if: needs.preflight.outputs.run_linux == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - linux-core-static
+          - linux-static
+          - linux-shared
+    steps:
+      - name: Install toolchain (intentionally without libdrm-dev)
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            ninja-build cmake gcc-14 g++-14
+
+      - name: Checkout HesSystemInfo (private)
+        uses: actions/checkout@v4
+        with:
+          repository: HesWidgetsGallery/HesSystemInfo
+          ref: ${{ needs.preflight.outputs.target_ref }}
+          token: ${{ secrets.HES_SYSTEMINFO_TOKEN }}
+          path: HesSystemInfo
+          persist-credentials: false
+
+      - name: Verify all vendored ThirdParty SHA-256 modules
+        if: matrix.preset == 'linux-core-static'
+        run: |
+          cat <<'EOF' > verify_deps.cmake
+          include("${CMAKE_CURRENT_LIST_DIR}/HesSystemInfo/cmake/Dependencies.cmake")
+          hes_systeminfo_require_magic_enum()
+          hes_systeminfo_require_nvml_headers()
+          hes_systeminfo_require_adlx_headers()
+          hes_systeminfo_require_amdsmi_headers()
+          hes_systeminfo_require_igcl_headers()
+          hes_systeminfo_require_drm_headers()
+          message(STATUS "All 6 ThirdParty SHA-256 modules verified successfully.")
+          EOF
+          cmake -P verify_deps.cmake
+
+      - name: Configure, Build, Smoke Run, Install & PackageConsumer
+        env:
+          CC: gcc-14
+          CXX: g++-14
+        run: |
+          set -euo pipefail
+          cd HesSystemInfo
+
+          PRESET="${{ matrix.preset }}"
+          INSTALL_PREFIX="${PWD}/build/install/${PRESET}"
+
+          cmake --preset "${PRESET}"
+          cmake --build --preset "${PRESET}" --parallel
+
+          "./build/${PRESET}/hes_systeminfo_core_example"
+
+          if [ "${PRESET}" != "linux-core-static" ]; then
+            "./build/${PRESET}/hes_systeminfo_cli" \
+              --components=Os,Cpu,Memory --no-sensitive --summary
+          fi
+
+          cmake --install "build/${PRESET}" --prefix "${INSTALL_PREFIX}"
+
+          if grep -rnE "ThirdParty|third_party|Reference" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
+            echo "ERROR: Leaked internal dependency path in installed CMake config!" >&2
+            exit 1
+          fi
+
+          if [ "${PRESET}" = "linux-core-static" ]; then
+            CONSUMER_COMPONENTS="Core"
+          else
+            CONSUMER_COMPONENTS="SystemInfo;OS;CPU;Memory"
+          fi
+
+          cmake -S "${INSTALL_PREFIX}/share/HesSystemInfo/examples/PackageConsumer" \
+            -B "build/consume-${PRESET}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}" \
+            "-DHES_SYSTEMINFO_CONSUMER_COMPONENTS=${CONSUMER_COMPONENTS}"
+          cmake --build "build/consume-${PRESET}" --parallel
+          "./build/consume-${PRESET}/hes_systeminfo_package_example"
+
+  macos-clang:
+    name: macOS AppleClang (${{ matrix.preset }})
+    needs: preflight
+    if: needs.preflight.outputs.run_macos == 'true'
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        preset:
+          - macos-core-static
+          - macos-static
+          - macos-shared
+    steps:
+      - name: Install Ninja
+        run: brew install ninja
+
+      - name: Checkout HesSystemInfo (private)
+        uses: actions/checkout@v4
+        with:
+          repository: HesWidgetsGallery/HesSystemInfo
+          ref: ${{ needs.preflight.outputs.target_ref }}
+          token: ${{ secrets.HES_SYSTEMINFO_TOKEN }}
+          path: HesSystemInfo
+          persist-credentials: false
+
+      - name: Configure, Build, Smoke Run, Install & PackageConsumer
+        run: |
+          set -euo pipefail
+          cd HesSystemInfo
+
+          PRESET="${{ matrix.preset }}"
+          INSTALL_PREFIX="${PWD}/build/install/${PRESET}"
+
+          cmake --preset "${PRESET}"
+          cmake --build --preset "${PRESET}" --parallel
+
+          "./build/${PRESET}/hes_systeminfo_core_example"
+
+          if [ "${PRESET}" != "macos-core-static" ]; then
+            "./build/${PRESET}/hes_systeminfo_cli" \
+              --components=Os,Cpu,Memory --no-sensitive --summary
+          fi
+
+          cmake --install "build/${PRESET}" --prefix "${INSTALL_PREFIX}"
+
+          if grep -rnE "ThirdParty|third_party|Reference" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
+            echo "ERROR: Leaked internal dependency path in installed CMake config!" >&2
+            exit 1
+          fi
+
+          if [ "${PRESET}" = "macos-core-static" ]; then
+            CONSUMER_COMPONENTS="Core"
+          else
+            CONSUMER_COMPONENTS="SystemInfo;OS;CPU;Memory"
+          fi
+
+          cmake -S "${INSTALL_PREFIX}/share/HesSystemInfo/examples/PackageConsumer" \
+            -B "build/consume-${PRESET}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_PREFIX_PATH="${INSTALL_PREFIX}" \
+            "-DHES_SYSTEMINFO_CONSUMER_COMPONENTS=${CONSUMER_COMPONENTS}"
+          cmake --build "build/consume-${PRESET}" --parallel
+          "./build/consume-${PRESET}/hes_systeminfo_package_example"
