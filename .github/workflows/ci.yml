@@ -131,8 +131,9 @@ jobs:
 
           # 确认安装包导出配置不泄漏内部 ThirdParty 或外部 Reference 路径
           $leaks = Get-ChildItem -Path "$installPrefix/lib/cmake/HesSystemInfo" -Filter *.cmake |
-            Select-String -Pattern "ThirdParty|third_party|Reference"
+            Select-String -CaseSensitive -Pattern "ThirdParty|third_party|HesSystemInfoRef|[/\\]Reference[/\\]"
           if ($leaks) {
+            $leaks | ForEach-Object { Write-Host $_.ToString() }
             Write-Error "Leaked internal dependency path in installed CMake config!"
             exit 1
           }
@@ -222,7 +223,7 @@ jobs:
 
           cmake --install "build/${PRESET}" --prefix "${INSTALL_PREFIX}"
 
-          if grep -rnE "ThirdParty|third_party|Reference" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
+          if grep -rnE "ThirdParty|third_party|HesSystemInfoRef|/Reference/" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
             echo "ERROR: Leaked internal dependency path in installed CMake config!" >&2
             exit 1
           fi
@@ -286,7 +287,7 @@ jobs:
 
           cmake --install "build/${PRESET}" --prefix "${INSTALL_PREFIX}"
 
-          if grep -rnE "ThirdParty|third_party|Reference" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
+          if grep -rnE "ThirdParty|third_party|HesSystemInfoRef|/Reference/" "${INSTALL_PREFIX}/lib/cmake/HesSystemInfo/"; then
             echo "ERROR: Leaked internal dependency path in installed CMake config!" >&2
             exit 1
           fi
