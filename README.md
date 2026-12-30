@@ -8,7 +8,7 @@ Cross-platform GitHub Actions CI workflows for the private [`HesWidgetsGallery/H
 | --- | --- | --- | --- |
 | Windows | `windows-latest` | MSVC (`x64`) | `windows-core-static`, `windows-static`, `windows-shared` |
 | Linux | `ubuntu-24.04` | GCC 14 + Ninja | `linux-core-static`, `linux-static`, `linux-shared` |
-| macOS | `macos-15` | AppleClang + Ninja | `macos-core-static`, `macos-static`, `macos-shared` |
+| macOS | `macos-26` | AppleClang + Ninja | `macos-core-static`, `macos-static`, `macos-shared` |
 
 Each job performs:
 1. Checkout of `HesWidgetsGallery/HesSystemInfo` at the requested `ref` (`persist-credentials: false`).

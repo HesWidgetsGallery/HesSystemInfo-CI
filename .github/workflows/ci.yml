@@ -246,7 +246,7 @@ jobs:
     name: macOS AppleClang (${{ matrix.preset }})
     needs: preflight
     if: needs.preflight.outputs.run_macos == 'true'
-    runs-on: macos-15
+    runs-on: macos-26
     strategy:
       fail-fast: false
       matrix:
@@ -255,8 +255,11 @@ jobs:
           - macos-static
           - macos-shared
     steps:
-      - name: Install Ninja
-        run: brew install ninja
+      - name: Install Ninja & inspect Xcode toolchain
+        run: |
+          brew install ninja
+          xcodebuild -version
+          clang++ --version
 
       - name: Checkout HesSystemInfo (private)
         uses: actions/checkout@v4
